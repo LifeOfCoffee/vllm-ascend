@@ -694,6 +694,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             length_chunks.append(np.full(local_blocks.size, local_len * heads, dtype=np.uint64))
         return concat_uint64_chunks(src_chunks), concat_uint64_chunks(dst_chunks), concat_uint64_chunks(length_chunks)
 
+    def _try_write_attention_batch(self, batch, local_index, remote_index, pp, worker, spec) -> bool:
+        """Allow a transport to pack and synchronously send this batch."""
+        return False
+
     def _execute_layer_transfer(self, batch: LayerTransferBatch) -> str | None:
         # Backend contract: synchronous WRITE returns only after host/device
         # accesses finish, including on failure. The connector waits for this
@@ -729,6 +733,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 dst_addrs = as_uint64_transfer_array(dst_list)
                 lengths = as_uint64_transfer_array(length_list)
             else:
+                if self._try_write_attention_batch(batch, local_index, remote_index, pp, worker, spec):
+                    return None
                 src_addrs, dst_addrs, lengths = self._build_attention_transfer_arrays(
                     batch, local_index, remote_index, pp, worker, spec
                 )

@@ -8,6 +8,7 @@ import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import replace
 from functools import partial
+from itertools import groupby, islice
 from typing import Any
 
 import numpy as np
@@ -39,7 +40,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFa
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
 )
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import batch_transfer_sync_read
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
+    batch_transfer_sync_read,
+    batch_transfer_sync_write,
+)
 from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array, concat_uint64_chunks
 from vllm_ascend.hisparse.binding import get_hisparse_indexer_specs, write_hisparse_indexer_c8
 from vllm_ascend.utils import get_kv_cache_tensor_layers
@@ -580,6 +584,122 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
 class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
     """Send restored and newly computed P pages while AscendStore holds the layer slot."""
 
+    # One registered allocation shared by sender threads. A WRITE owns it until completion.
+    _mla_send_buffer: torch.Tensor | None = None
+    _mla_send_bytes = 4 * 1024 * 1024
+    _mla_packing_disabled = False
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._mla_send_lock = threading.Lock()
+
+    def _try_write_attention_batch(self, batch, local_index, remote_index, pp, worker, spec) -> bool:
+        if self._mla_packing_disabled or batch.layer_name not in pp.hisparse_host_layers:
+            return False
+        local = self.transfer_metadata
+        bases = local.kv_caches_base_addr[local_index]
+        if len(bases) == 1 and len(local.block_shapes[local_index][0]) != 1:
+            return False
+        host_bases = worker.kv_caches_base_addr[remote_index]
+        if len(bases) not in (1, 2) or len(host_bases) != 1:
+            return False
+        tokens = local.layer_block_sizes[local_index] // local.block_size_scales[local_index][0]
+        page_bytes = pp.block_lens[remote_index][0]
+        if page_bytes > self._mla_send_bytes or not any(
+            (r.start_token + tokens - 1) // tokens < r.end_token // tokens for r in batch.requests
+        ):
+            return False
+        width, components = _mla_components(
+            tokens, bases, local, local_index, page_bytes, spec, self.vllm_config.model_config
+        )
+        caches = as_kv_cache_tensors(self.kv_caches[batch.layer_name])
+        planes = []
+        for base, stride, size, offset in components:
+            for cache in caches:
+                storage = cache.untyped_storage()
+                start = base - storage.data_ptr()
+                if 0 <= start <= storage.nbytes() - tokens * size:
+                    blocks = 1 + (storage.nbytes() - start - tokens * size) // stride
+                    plane = torch.empty(0, dtype=torch.uint8, device=cache.device).set_(
+                        storage, start, (blocks, tokens, size), (stride, size, 1)
+                    )
+                    planes.append((plane, offset, size))
+                    break
+            else:
+                raise ValueError("MLA component is outside the registered layer storage")
+
+        session = f"{worker.local_ip}:{worker.te_rpc_port}"
+        host = (host_bases[0], pp.block_strides[remote_index][0])
+
+        def write(addresses):
+            arrays = (as_uint64_transfer_array(column) for column in addresses)
+            ret = batch_transfer_sync_write(self.engine, session, *arrays)
+            if ret < 0:
+                raise RuntimeError(f"Mooncake WRITE failed: session={session}, ret={ret}")
+
+        direct: WriteAddresses = ([], [], [])
+
+        def flush_direct():
+            if direct[0]:
+                write(direct)
+                for column in direct:
+                    column.clear()
+
+        for req in batch.requests:
+            if len(req.local_block_ids) != len(req.remote_block_ids):
+                raise ValueError("HiSparse Push requires matching local and remote block counts")
+        with self._mla_send_lock:
+            if self._mla_packing_disabled:
+                return False
+            if self._mla_send_buffer is None:
+                try:
+                    buffer = planes[0][0].new_empty(self._mla_send_bytes)
+                    stream = torch.npu.Stream(device=buffer.device)
+                except torch.OutOfMemoryError:
+                    logger.warning("MLA packing buffer unavailable; using direct Push writes")
+                    self._mla_packing_disabled = True
+                    return False
+                if self.engine.register_memory(buffer.data_ptr(), buffer.nbytes) != 0:
+                    logger.warning("MLA packing buffer registration failed; using direct Push writes")
+                    self._mla_packing_disabled = True
+                    return False
+                self._mla_send_buffer = buffer
+                self._mla_send_stream = stream
+            batch.event.synchronize()
+            buffer = self._mla_send_buffer
+            capacity = buffer.numel() // page_bytes
+            for req in batch.requests:
+                pages = _push_pages(req, tokens)
+                for full, group in groupby(pages, lambda p: p[2] == 0 and p[3] == tokens):
+                    if not full:
+                        for src, dst, start, stop in group:
+                            part = replace(
+                                req, local_block_ids=(src,), remote_block_ids=(dst,), start_token=start, end_token=stop
+                            )
+                            partial = self._host_write_addresses([part], tokens, components, width, *host)
+                            for column, values in zip(direct, partial, strict=True):
+                                column.extend(values)
+                        continue
+                    flush_direct()
+                    while chunk := list(islice(group, capacity)):
+                        if chunk[-1][1] < chunk[0][1] and all(b[1] < a[1] for a, b in zip(chunk, chunk[1:])):
+                            chunk.reverse()
+                        local_ids = [entry[0] for entry in chunk]
+                        remote_ids = [entry[1] for entry in chunk]
+                        packed = buffer[: len(chunk) * page_bytes].view(len(chunk), tokens, width)
+                        with torch.npu.stream(self._mla_send_stream):
+                            try:
+                                _pack_mla_pages(planes, local_ids, packed)
+                            finally:
+                                self._mla_send_stream.synchronize()
+                        write(
+                            _full_push_ranges(
+                                range(len(chunk)), remote_ids, (buffer.data_ptr(), page_bytes), host, page_bytes
+                            )
+                        )
+            flush_direct()
+        return True
+
     def _get_remote_metadata(self, params: dict[str, Any]) -> MooncakeTransferMetadataGroups:
         remote = super()._get_remote_metadata(params)
         if any(pp.hisparse_host_layers for pp in remote.metadata_by_pp_rank.values()):
@@ -702,6 +822,15 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
             for source, destination, row_widths in transfers:
                 _append_page_writes(req, tokens, source, destination, row_widths, addresses)
         return addresses
+
+
+def _pack_mla_pages(planes, local_ids: list[int], packed: torch.Tensor) -> None:
+    first = local_ids[0]
+    contiguous = all(block == first + i for i, block in enumerate(local_ids))
+    indices = None if contiguous else torch.tensor(local_ids, device=packed.device, dtype=torch.long)
+    for plane, offset, size in planes:
+        rows = plane.narrow(0, first, len(local_ids)) if indices is None else plane.index_select(0, indices)
+        packed[:, :, offset : offset + size].copy_(rows)
 
 
 def _push_pages(req: LayerTransferRequest, tokens: int) -> Iterator[tuple[int, int, int, int]]:

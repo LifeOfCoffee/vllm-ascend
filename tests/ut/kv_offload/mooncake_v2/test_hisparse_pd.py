@@ -21,11 +21,12 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _MemFabricPushWorker,
     validate_hisparse_pd_config,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import push_worker, transport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
     MooncakePullConnectorWorker,
     MooncakePullRecvingThread,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import LayerTransferBatch, LayerTransferRequest
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
 
 from .helpers import make_full_spec, make_metadata_groups, make_pp_metadata, make_sfa_indexer_spec
@@ -755,3 +756,94 @@ def test_push_keeps_adjacent_requests_separate(push_layer):
     requests = [NS(local_block_ids=(i,), remote_block_ids=(i,), start_token=0, end_token=4) for i in (1, 2)]
     addresses = _push_addresses(layer, spec, requests, [buf], [buf], [8], [8], [8], [8])
     assert addresses[2] == [8, 8]
+
+
+@pytest.mark.parametrize("flat", [False, True])
+@pytest.mark.parametrize("failure", [None, "write", "register", "oom"])
+def test_split_mla_push_packs_full_pages(monkeypatch, flat, failure):
+    worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
+    worker._mla_send_lock = threading.Lock()
+    worker._mla_send_bytes = 24  # Two full pages per registered window.
+    tokens = 4
+    data = torch.arange(60, dtype=torch.uint8).reshape(5, 12)
+    keys, rope = data[:, :8], data[:, 8:]
+    caches = [data] if flat else [keys.contiguous(), rope.contiguous()]
+    worker.kv_caches = {"main": caches}
+    worker.vllm_config = NS(model_config=NS(hf_text_config=NS(kv_lora_rank=2, qk_rope_head_dim=1)))
+    worker.transfer_metadata = NS(
+        kv_caches_base_addr=[[t.data_ptr() for t in caches]],
+        block_lens=[[12] if flat else [8, 4]],
+        block_strides=[[t.stride(0) for t in caches]],
+        block_shapes=[[(12,)] if flat else [(4, 2), (4, 1)]],
+        layer_block_sizes=[tokens],
+        block_size_scales=[[1]],
+    )
+    expected = torch.full((7, 14), 255, dtype=torch.uint8)
+    target = expected.clone()
+    dest = NS(local_ip="peer", te_rpc_port=1, kv_caches_base_addr=[[target.data_ptr()]])
+    pp = NS(hisparse_host_layers=("main",), block_lens=[[12]], block_strides=[[14]])
+    req = LayerTransferRequest("r", (2, 4, 1, 0, 3), (0, 6, 4, 3, 2), 1, 19)
+    event, stream = MagicMock(), MagicMock()
+    pp.layer_names = ["main"]
+    pp.metadata_by_pcp_rank = {0: NS(metadata_by_tp_rank={0: dest})}
+    remote = NS(metadata_by_pp_rank={0: pp})
+    batch = LayerTransferBatch("main", (0, 0, 0), remote, (req,), event)
+    worker._layer_indices = worker.layer_name_to_spec_index = {"main": 0}
+    spec = NS(dtype=torch.uint8)
+    monkeypatch.setattr(torch, "npu", NS(Stream=lambda **_: stream, stream=lambda _: nullcontext()), raising=False)
+    worker.kv_cache_specs = [spec]
+    if failure == "oom":
+        monkeypatch.setattr(torch.Tensor, "new_empty", MagicMock(side_effect=torch.OutOfMemoryError))
+    for local, remote, start, stop in hisparse_pd._push_pages(req, tokens):
+        rows = torch.cat((keys[local].reshape(4, 2), rope[local].reshape(4, 1)), dim=1)
+        expected[remote, 3 * start : 3 * stop] = rows[start:stop].flatten()
+    writes = []
+
+    def write(engine, session, src, dst, sizes):
+        event.synchronize.assert_called()
+        writes.append(sizes.tolist())
+        if 12 in sizes:
+            stream.synchronize.assert_called()
+            if failure == "write":
+                return -1
+        for a, b, size in zip(src, dst, sizes, strict=True):
+            ctypes.memmove(int(b), int(a), int(size))
+        return 0
+
+    worker.engine = NS(register_memory=MagicMock(return_value=-1 if failure == "register" else 0))
+    monkeypatch.setattr(hisparse_pd, "batch_transfer_sync_write", write)
+    monkeypatch.setattr(push_worker, "batch_transfer_sync_write", write)
+
+    def run():
+        return worker._execute_layer_transfer(batch)
+
+    if failure == "write":
+        assert "WRITE failed" in run()
+        assert len(writes) == 2
+        assert not worker._mla_send_lock.locked()
+    elif failure in ("register", "oom"):
+        assert run() is None
+        assert torch.equal(target, expected)
+        assert len(writes) == 1
+        assert worker._mla_packing_disabled
+        assert run() is None
+    else:
+        assert run() is None
+        assert writes == [[2, 2, 2, 1, 1, 1], [12, 12], [12], [2, 2, 2, 1, 1, 1]]
+        assert torch.equal(target, expected)
+        # Reuse the registered buffer and coalesce tightly packed destinations.
+        req = LayerTransferRequest("r", (4, 1), (2, 3), 0, 8)
+        batch = replace(batch, requests=(req,))
+        pp.block_strides = [[12]]
+        assert run() is None
+        assert writes[-1] == [24]
+        assert torch.equal(
+            target.flatten()[24:48],
+            torch.cat([torch.cat((keys[i].reshape(4, 2), rope[i].reshape(4, 1)), dim=1).flatten() for i in (4, 1)]),
+        )
+        short = LayerTransferRequest("short", (3,), (0,), 1, 2)
+        batch = replace(batch, requests=(short, replace(short, remote_block_ids=(1,)), req))
+        writes.clear()
+        assert run() is None
+        assert writes == [[2, 1, 2, 1], [24]]
+    assert worker.engine.register_memory.call_count == (0 if failure == "oom" else 1)

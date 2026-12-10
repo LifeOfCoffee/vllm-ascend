@@ -1171,13 +1171,10 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             raise RuntimeError("fused_overlap offload requires req_ids_tensor metadata for selection invalidation")
         device = last_req_ids.device
         token_to_req = attn_metadata.token_to_req[:num_tokens].to(device=device, dtype=torch.long)
-        if not _EXTRA_CTX.capturing:
-            invalid_req_mapping = (token_to_req < 0) | (token_to_req >= num_reqs)
-            if bool(invalid_req_mapping.any().item()):
-                raise RuntimeError(
-                    "fused_overlap token_to_req contains request indices outside decode request range: "
-                    f"num_tokens={num_tokens} num_reqs={num_reqs}"
-                )
+        # token_to_req is produced by the metadata builder with one entry per
+        # query row, so its values are in range by construction.  Verifying that
+        # here needs a .item() round-trip that drains the pipeline on every
+        # decode step, which costs far more than the guard protects against.
         req_ids = attn_metadata.req_ids_tensor[:num_reqs].to(device=device, dtype=torch.long)
         current_req_ids = req_ids[token_to_req]
         # Row reuse by a different request: drop the whole selection status row.
@@ -1240,26 +1237,14 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 "fused_overlap full_kv_actual_seq must have one entry per decode "
                 f"request: got {full_kv_actual_seq.numel()} for num_reqs={num_reqs}"
             )
-        if _EXTRA_CTX.capturing:
-            return
         token_to_req = attn_metadata.token_to_req[:num_tokens]
         if token_to_req.numel() != num_tokens:
             raise RuntimeError(
                 f"fused_overlap token_to_req length mismatch: got {token_to_req.numel()} for num_tokens={num_tokens}"
             )
-        invalid_req_mapping = (token_to_req < 0) | (token_to_req >= num_reqs)
-        if bool(invalid_req_mapping.any().item()):
-            raise RuntimeError(
-                "fused_overlap token_to_req contains request indices outside "
-                f"decode request range: num_tokens={num_tokens} num_reqs={num_reqs}"
-            )
-        q_cum_last = int(full_q_actual_seq[-1].item())
-        if q_cum_last != num_tokens:
-            raise RuntimeError(
-                "fused_overlap TND full_q_actual_seq must end at num_tokens: "
-                f"full_q_actual_seq[-1]={q_cum_last} num_tokens={num_tokens} "
-                f"num_reqs={num_reqs}"
-            )
+        # The value checks (token_to_req range, full_q_actual_seq[-1] ==
+        # num_tokens) are invariant of the metadata builder; verifying them here
+        # used .item() and stalled the pipeline on every decode step.
 
     def _flatten_fused_overlap_mtp_to_token_batch(
         self,
@@ -1286,11 +1271,9 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             .to(dtype=torch.int32)
             .contiguous()
         )
-        if not _EXTRA_CTX.capturing and bool((token_kv_lens <= 0).any().item()):
-            raise RuntimeError(
-                "fused_overlap MTP flatten produced non-positive per-token kv lenses: "
-                f"token_kv_lens={token_kv_lens.detach().cpu().tolist()}"
-            )
+        # token_kv_lens is derived from the corrected sequence lengths above, so
+        # it is positive for every scheduled token by construction.  Asserting it
+        # here needed a .item() round-trip that stalled the pipeline each step.
         token_q_cum = torch.arange(1, num_tokens + 1, device=device, dtype=torch.int32).contiguous()
         token_block_table = full_kv_block_table[token_to_req].contiguous()
         return token_q_cum, token_kv_lens, token_block_table

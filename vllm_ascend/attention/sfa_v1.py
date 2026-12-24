@@ -1600,6 +1600,14 @@ class AscendSFAImpl(MLAAttentionImpl):
         )
         return None, None
 
+    def _project_native_qkv(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
+        assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
+        q_c, kv = self.fused_qkv_a_proj(hidden_states)[0].split(
+            (self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim), dim=-1
+        )
+        return self.q_a_layernorm(q_c), kv
+
     # Return `ql_nope`, `q_pe`
     def _q_proj_and_k_up_proj(self, x):
         q_nope, q_pe = (
@@ -2304,14 +2312,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             if self.prepare_native_inputs_hook is not None:
                 q_c, kv_no_split = self.prepare_native_inputs_hook(hidden_states)
             else:
-                assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
-                qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
-                q_c, kv_no_split = qkv_lora.split(
-                    [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                    dim=-1,
-                )
-                assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
-                q_c = self.q_a_layernorm(q_c)
+                q_c, kv_no_split = self._project_native_qkv(hidden_states)
 
             # The prepared hidden states feed the indexer's k path (same stage
             # as the weights path input).

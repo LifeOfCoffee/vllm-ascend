@@ -7,8 +7,14 @@ import torch
 import torch.nn.functional as F
 from vllm.forward_context import get_forward_context
 
-from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
+from vllm_ascend.attention.indexer import (
+    AscendHiSparseIndexerBackend,
+    AscendHiSparseIndexerMetadataBuilder,
+    AscendSFAIndexerBackend,
+    AscendSFAIndexerMetadataBuilder,
+)
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
+from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl, AscendHiSparseMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl, AscendSFAMetadata, AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, PreprocessType, merge_prefill_chunks
 from vllm_ascend.device.device_op import DeviceOperator
@@ -97,18 +103,26 @@ def _uses_model_rope(vllm_config):
     return "mrope_section" in (vllm_config.model_config.hf_text_config.rope_parameters or {})
 
 
-class Glm54IndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+class _Glm54RoPEMixin:
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
         self.use_rope = self.use_rope and not _uses_model_rope(vllm_config)
 
 
-class Glm54IndexerBackend(AscendSFAIndexerBackend):
+class Glm54IndexerMetadataBuilder(_Glm54RoPEMixin, AscendSFAIndexerMetadataBuilder):
+    pass
+
+
+class _Glm54IndexerMixin:
+    """Keep GLM-5.4 scoring independent of the cache writer and metadata builder."""
+
     def __init__(self, vllm_indexer, qk_rope_head_dim):
         super().__init__(vllm_indexer, qk_rope_head_dim)
         self.is_rope_neox_style = False
         self.use_torch_npu_lightning_indexer = True
 
+
+class Glm54IndexerBackend(_Glm54IndexerMixin, AscendSFAIndexerBackend):
     @classmethod
     def supports_fused_cache_store(cls) -> bool:
         return True
@@ -118,10 +132,8 @@ class Glm54IndexerBackend(AscendSFAIndexerBackend):
         return Glm54IndexerMetadataBuilder
 
 
-class Glm54SFAMetadataBuilder(AscendSFAMetadataBuilder):
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
-        self.use_rope = self.use_rope and not _uses_model_rope(vllm_config)
+class Glm54SFAMetadataBuilder(_Glm54RoPEMixin, AscendSFAMetadataBuilder):
+    pass
 
 
 class Glm54SFABackend(AscendSFABackend):
@@ -140,14 +152,16 @@ class Glm54SFABackend(AscendSFABackend):
         return Glm54SFAImpl
 
 
-class Glm54SFAImpl(AscendSFAImpl):
-    """The first pass owns the projections and the Top-K reused by later passes."""
-
+class _Glm54KVProjectionMixin:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         scheme = self._get_layer_quant_method(self.kv_b_proj)
         if isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod):
             self.kv_b_proj.quant_method = Glm54MXFP8KVProjection(scheme)
+
+
+class Glm54SFAImpl(_Glm54KVProjectionMixin, AscendSFAImpl):
+    """The first pass owns the projections and the Top-K reused by later passes."""
 
     def retain_loop_topk(self) -> None:
         """Save this anchor's selection for the later passes sharing its buffer."""
@@ -228,6 +242,34 @@ class Glm54SFAImpl(AscendSFAImpl):
         self._finalize_o_proj(self._v_up_proj(latent), output[:count])
         output[count:].zero_()
         return output
+
+
+class Glm54HiSparseIndexerMetadataBuilder(_Glm54RoPEMixin, AscendHiSparseIndexerMetadataBuilder):
+    pass
+
+
+class Glm54HiSparseIndexerBackend(_Glm54IndexerMixin, AscendHiSparseIndexerBackend):
+    @staticmethod
+    def get_builder_cls():
+        return Glm54HiSparseIndexerMetadataBuilder
+
+
+class Glm54HiSparseMetadataBuilder(_Glm54RoPEMixin, AscendHiSparseMetadataBuilder):
+    pass
+
+
+class Glm54HiSparseSFABackend(Glm54SFABackend):
+    @staticmethod
+    def get_builder_cls():
+        return Glm54HiSparseMetadataBuilder
+
+    @staticmethod
+    def get_impl_cls():
+        return Glm54HiSparseImpl
+
+
+class Glm54HiSparseImpl(_Glm54KVProjectionMixin, AscendHiSparseImpl):
+    pass
 
 
 class LoopAttentionImpl:

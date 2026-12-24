@@ -3,6 +3,7 @@
 """Ascend SFA execution over upstream HiSparse's resident and hot cache pool."""
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
@@ -30,7 +31,7 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
-from vllm_ascend.attention.utils import is_dcp_enabled
+from vllm_ascend.attention.utils import PreprocessType, is_dcp_enabled
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
@@ -239,6 +240,14 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
 class AscendHiSparseImpl(AscendSFAImpl):
     """Keep HiSparse residency decisions on device, with an SFA layout bridge."""
 
+    has_kv_reuse_cache = False
+
+    _loop_decode_kv: tuple[torch.Tensor, torch.Tensor, bool] | None = None
+
+    def retain_loop_topk(self) -> None:
+        """Keep the anchor selection even when the first loop layer shares its indexer."""
+        self.use_index_cache = True
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if self.enable_sparse_sfa_turboquant:
@@ -309,6 +318,44 @@ class AscendHiSparseImpl(AscendSFAImpl):
             self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         )
         self._kv_staging_capacity = (max_rows + 127) // 128 * 128
+
+    def forward_window(
+        self,
+        hidden_states: torch.Tensor,
+        window_cache: tuple[torch.Tensor, ...],
+        window_metadata: AscendSFAMetadata,
+        output: torch.Tensor,
+        *,
+        main_metadata: AscendHiSparseMetadata,
+        slots: torch.Tensor,
+        attend: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        """Project and write only the local window. Main owns the HiSparse swap state."""
+        count = window_metadata.num_actual_tokens
+        cos, sin = main_metadata.cos[:count], main_metadata.sin[:count]
+        # Bypass the HiSparse Main write target. Loop2 owns SWA slots and reuses Loop1's Top-K.
+        if self.preprocess_type == PreprocessType.PROLOG_V3:
+            _, q_latent, q_rope, _ = super()._sfa_preprocess_prolog_v3(
+                hidden_states[:count], window_cache, cos, sin, slots, attn_metadata=window_metadata, use_indexer=False
+            )
+        else:
+            q_c, kv = self._project_native_qkv(hidden_states[:count])
+            _, _, _, payload = self._native_c8_kv(kv, cos, sin, window_cache, slots, window_metadata)
+            valid = (
+                main_metadata.query_start_loc[-1:] if getattr(main_metadata, "hisparse_for_capture", False) else None
+            )
+            cache_ops.scatter_packed_kv(
+                payload, payload[:, :0], window_cache[0].squeeze(2).view(torch.uint8), slots, valid
+            )
+            q_latent, q_rope = self._q_proj_and_k_up_proj(q_c)
+            q_rope = self.rope_single(q_rope, cos, sin)
+        self._prefetch_o_proj_in_preprocess()
+        self._prefetch_o_proj_before_attention(main_metadata)
+        indices = self._get_indexcache_topk_indices(count).squeeze(1)
+        result = attend(q_latent, q_rope, indices)
+        self._finalize_o_proj(self._v_up_proj(result), output[:count])
+        output[count:].zero_()
+        return output
 
     def _fused_preprocess_type(self):
         # Reuse SFA's supported quantization/weight preparation. The HiSparse
@@ -483,6 +530,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
         finish_hisparse_kv_update(cache, attn_metadata)
 
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
+        if self.has_kv_reuse_cache:
+            self._loop_decode_kv = None
         if self.enable_sparse_sfa_c8:
             self._c8_length_workspace()
             if self.use_pcp:
@@ -535,17 +584,21 @@ class AscendHiSparseImpl(AscendSFAImpl):
 
         return finish if defer_wait else finish()
 
+    def _native_c8_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata):
+        from vllm_ascend.hisparse.c8 import pack_c8_components
+
+        rope, latent, scales = super()._exec_kv_local(kv_no_split, cos, sin, kv_cache, slots, attn_metadata)
+        packed = pack_c8_components(
+            latent.contiguous(), rope.contiguous(), scales.contiguous(), rope_head_dim=self.qk_rope_head_dim
+        )
+        return rope, latent, scales, packed
+
     def _exec_kv_local(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata):
         from vllm_ascend.hisparse.cache_ops import scatter_packed_kv
 
         assert self.kv_a_layernorm is not None
         if self.enable_sparse_sfa_c8:
-            from vllm_ascend.hisparse.c8 import pack_c8_components
-
-            rope, latent, scales = super()._exec_kv_local(kv_no_split, cos, sin, kv_cache, slots, attn_metadata)
-            packed = pack_c8_components(
-                latent.contiguous(), rope.contiguous(), scales.contiguous(), rope_head_dim=self.qk_rope_head_dim
-            )
+            rope, latent, scales, packed = self._native_c8_kv(kv_no_split, cos, sin, kv_cache, slots, attn_metadata)
             self._scatter_c8_kv(packed, slots.numel(), attn_metadata)
             return rope, latent, scales
         values = kv_no_split.reshape(-1, self.kv_lora_rank + self.qk_rope_head_dim)
@@ -592,6 +645,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         indices_are_mapped=False,
         lengths=None,
         overlap_inputs=None,
+        return_lse=False,
     ):
         """Adapt native packed rows to the existing quantized SFA operation.
 
@@ -664,9 +718,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
             key_quant_mode=2,
             value_quant_mode=2,
             rope_head_dim=rope_head_dim,
-            return_softmax_lse=False,
+            return_softmax_lse=return_lse,
         )
-        if isinstance(result, tuple):
+        if isinstance(result, tuple) and not return_lse:
             result = result[0]
         # Native C8 clears empty query/head ranges, including graph padding.
         # Avoid rescanning indices and allocating a second masked output.
@@ -780,6 +834,31 @@ class AscendHiSparseImpl(AscendSFAImpl):
             query, query_rope, logical_topk, metadata, query_ends, key_lengths
         ):
             return None
+        resident = self._c8_resident_prefill_view(metadata)
+        if resident is None:
+            return None
+        storage, table = resident
+        num_decodes = metadata.num_decodes
+        pa_block_size = storage.shape[1]
+        output = self._run_paged_prefill(
+            query, query_rope, logical_topk, metadata, query_ends, key_lengths, (storage.unsqueeze(2),), table
+        )
+        logger.info_once(
+            "[hisparse] Resident paged Prefill active: mixed=%s, pa_block_size=%d",
+            bool(num_decodes),
+            pa_block_size,
+            scope="process",
+        )
+        return output
+
+    def _c8_resident_prefill_view(self, metadata):
+        if (
+            not self.enable_sparse_sfa_c8
+            or metadata.hisparse_for_capture
+            or metadata.num_actual_tokens <= metadata.num_decode_tokens
+            or metadata.num_reqs != metadata.num_decodes + metadata.num_prefills
+        ):
+            return None
         cache = self.hisparse_cache
         view = cache.view
         state_indices = cache.runtime.request_state_indices
@@ -809,7 +888,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             return None
         sub_pages = block // pa_block_size
         page_stride = stride_rows // pa_block_size
-        storage = flat_view.view(-1, pa_block_size, 1, self.sfa_qsfa_packed_kv_head_dim)
+        storage = flat_view.view(-1, pa_block_size, self.sfa_qsfa_packed_kv_head_dim)
 
         num_decodes = metadata.num_decodes
         prefill_states = state_indices[num_decodes : metadata.num_reqs].clamp_min(0).to(torch.long)
@@ -817,16 +896,18 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if sub_pages > 1:
             offsets = torch.arange(sub_pages, device=table.device, dtype=table.dtype)
             table = (table.unsqueeze(-1) + offsets).flatten(1)
-        output = self._run_paged_prefill(
-            query, query_rope, logical_topk, metadata, query_ends, key_lengths, (storage,), table
-        )
-        logger.info_once(
-            "[hisparse] Resident paged Prefill active: mixed=%s, pa_block_size=%d",
-            bool(num_decodes),
-            pa_block_size,
-            scope="process",
-        )
-        return output
+        return storage, table
+
+    def _stage_prefill_topk(self, logical, metadata):
+        host = self.hisparse_cache.runtime.host_cache
+        host = host.view(-1, metadata.prefill.host_staging_plan.block_size, host.shape[-1])
+        staged, staged_table, req_ids = self.index_group.stage_prefill_rows(self.index_group_index, host, metadata)
+        nonnegative = logical.clamp_min(0)
+        block_ids = nonnegative.to(torch.int64) // metadata.block_size
+        request_tables = staged_table[req_ids[: logical.shape[0]].to(torch.int64)]
+        physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
+        physical = physical + nonnegative % metadata.block_size
+        return staged, physical.masked_fill(logical < 0, -1).to(torch.int32)
 
     def _execute_sparse_flash_attention_process(
         self,
@@ -903,12 +984,16 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 )
                 if overlap is not None:
                     overlap_inputs = overlap.all_hit_inputs(num_decode)
+            mapped = overlap_inputs is not None or cache.runtime.cache_ops.attention_capacity > 0
+            if self.has_kv_reuse_cache:
+                self._loop_decode_kv = (physical_cache, physical, mapped)
+
             output = self._attention_physical(
                 decode_query,
                 decode_rope,
                 physical_cache,
                 physical,
-                indices_are_mapped=overlap_inputs is not None or cache.runtime.cache_ops.attention_capacity > 0,
+                indices_are_mapped=mapped,
                 lengths=lengths,
                 overlap_inputs=overlap_inputs,
             )
@@ -942,7 +1027,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     if metadata.num_actual_tokens < logical.shape[0]:
                         # Padded rows have masked TopK and may have negative request IDs.
                         req_ids = req_ids.clamp_min(0)
-                    request_tables = staged_table[req_ids.to(torch.int64)]
+                    request_tables = staged_table[req_ids[: selected.shape[0]].to(torch.int64)]
                     physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
                     physical = physical + nonnegative % metadata.block_size
                     physical = physical.masked_fill(selected < 0, -1).to(torch.int32)

@@ -1347,8 +1347,10 @@ def _has_contiguous_cache_in_cross_group_slot(
     }
     layers_by_slot: dict[int, list[str]] = {}
     for d in kv_cache_config.kv_cache_tensors:
+        # Layerwise rotation can place several owner/window pairs in one slot.
+        slot_layers = set(d.layers) if loop_owners and d.layer_stride == 0 else ()
         for idx, name in enumerate(d.layers):
-            if idx and d.layer_stride == 0 and loop_owners.get(name) == d.layers[0]:
+            if loop_owners.get(name) in slot_layers:
                 continue
             layers_by_slot.setdefault(d.offset + idx * d.layer_stride, []).append(name)
     shared_layers = {

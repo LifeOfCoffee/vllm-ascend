@@ -78,6 +78,8 @@ def make_specs(layers=6, index_stride=2, loop_layers=(2, 3)):
                 head_size=576,
                 dtype=torch.bfloat16,
                 sliding_window=128,
+                source_layer_index=index,
+                source_entry_name=name + ".attn",
             )
     return specs
 
@@ -312,7 +314,6 @@ def test_expanded_window_slots_alias_only_their_first_cycle_owners():
         index = int(name.split(".")[2])
         if isinstance(spec, Glm54WindowCacheSpec):
             name = f"model.layers.{index + 2}.attn"
-            spec = replace(spec, source_layer_index=index)
         elif index >= 4:
             name = name.replace(f"layers.{index}.", f"layers.{index + 2}.")
         specs[name] = spec
@@ -321,10 +322,28 @@ def test_expanded_window_slots_alias_only_their_first_cycle_owners():
     assert set(groups[1].layer_names) == {"model.layers.4.attn", "model.layers.5.attn"}
     plan = make_builder(config).get_kv_cache_config_from_groups(config, groups, 8)
     owners = {name: index for index, tensor in enumerate(plan.kv_cache_tensors) for name in tensor.layers}
+    assert plan.kv_dependencies["model.layers.4.attn"] == ("model.layers.2.attn",)
     assert owners["model.layers.4.attn"] == owners["model.layers.2.attn"]
     assert owners["model.layers.5.attn"] == owners["model.layers.3.attn"]
     assert len({owners[name] for name in groups[0].layer_names}) == len(groups[0].layer_names)
-    specs["model.layers.4.attn"] = replace(specs["model.layers.4.attn"], source_layer_index=99)
+    specs["model.layers.4.attn"] = replace(specs["model.layers.4.attn"], source_entry_name=None)
+    with pytest.raises(ValueError, match="no physical attention owner"):
+        make_groups(config, specs)
+
+
+def test_window_uses_named_source_when_a_layer_has_multiple_mla_entries():
+    specs = make_specs(layers=3, loop_layers=(2,))
+    owner = "model.layers.2.attn"
+    reader = "model.layers.3.attn"
+    specs["model.layers.2.aux.attn"] = specs[owner]
+    specs[reader] = specs.pop("model.layers.2.loop_kv")
+    config = make_config()
+    groups = make_groups(config, specs)
+    assert groups[1].backing_layers[reader] == owner
+    plan = make_builder(config).get_kv_cache_config_from_groups(config, groups, 8)
+    assert plan.kv_dependencies[reader] == (owner,)
+
+    specs[reader] = replace(specs[reader], source_entry_name="model.layers.2.missing")
     with pytest.raises(ValueError, match="no physical attention owner"):
         make_groups(config, specs)
 
@@ -353,7 +372,7 @@ def test_later_cycles_in_one_group_do_not_share_an_allocation():
     specs = make_specs(layers=3, loop_layers=(2,))
     window_spec = specs.pop("model.layers.2.loop_kv")
     for slot in (3, 4):
-        specs[f"model.layers.{slot}.attn"] = replace(window_spec, source_layer_index=2)
+        specs[f"model.layers.{slot}.attn"] = window_spec
     config = make_config()
     groups = make_groups(config, specs)
     builder = make_builder(config)
@@ -365,6 +384,10 @@ def test_later_cycles_in_one_group_do_not_share_an_allocation():
     owners = {name: index for index, tensor in enumerate(plan.kv_cache_tensors) for name in tensor.layers}
     assert owners["model.layers.3.attn"] == owners["model.layers.2.attn"]
     assert owners["model.layers.3.attn"] != owners["model.layers.4.attn"]
+    assert plan.kv_dependencies == {
+        "model.layers.3.attn": ("model.layers.2.attn",),
+        "model.layers.4.attn": ("model.layers.2.attn",),
+    }
 
 
 @pytest.mark.parametrize(

@@ -139,6 +139,7 @@ class LoopKVCache(nn.Module, AttentionLayerBase):
             uses_packed_sfa_main_cache=spec.uses_packed_sfa_main_cache,
             dcp_sharded=False,
             source_layer_index=extract_layer_index(source.layer_name),
+            source_entry_name=source.layer_name,
         )
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):

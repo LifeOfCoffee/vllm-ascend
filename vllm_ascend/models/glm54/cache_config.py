@@ -27,6 +27,7 @@ class Glm54WindowCacheSpec(AscendSlidingWindowMLASpec):
     max_tp_shards: int | None = 1
     uses_packed_sfa_main_cache: bool = False
     source_layer_index: int | None = field(default=None, compare=False)
+    source_entry_name: str | None = field(default=None, compare=False)
 
     def can_share_with(self, source: AscendMLAAttentionSpec) -> bool:
         return (
@@ -91,11 +92,11 @@ def get_glm54_kv_cache_groups(
         claimed = set()
         for name in group.layer_names:
             spec = specs[name]
-            index = spec.source_layer_index if spec.source_layer_index is not None else extract_layer_index(name)
-            if index not in owners:
-                raise ValueError(f"Loop cache has no physical attention owner: {name}")
-            owner = owners[index]
-            if not spec.can_share_with(specs[owner]):
+            owner = spec.source_entry_name
+            source = specs.get(owner)
+            if not isinstance(source, AscendMLAAttentionSpec) or source.is_draft:
+                raise ValueError(f"Loop cache has no physical attention owner: {name} -> {owner}")
+            if not spec.can_share_with(source):
                 raise ValueError("GLM-5.4 shared cache layers require matching component layouts")
             if owner not in claimed:
                 group.backing_layers[name] = owner
@@ -129,9 +130,17 @@ def get_glm54_kv_cache_config(
         offset += num_blocks * page_bytes
     for name, owner in aliases.items():
         tensors[owner].layers.append(name)
-    return KVCacheConfig(
+    config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=list(tensors.values()),
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
+    config.kv_dependencies = {
+        name: (spec.source_entry_name,)
+        for group in kv_cache_groups
+        if isinstance(group, Glm54WindowCacheGroup)
+        for name, spec in group.kv_cache_specs.items()
+        if spec.source_entry_name is not None
+    }
+    return config

@@ -246,6 +246,7 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
     source.impl.topk_indices_buffer = work_buffer
     assert cache.impl.source.impl.topk_indices_buffer is work_buffer
     assert spec.source_layer_index == 2
+    assert spec.source_entry_name == source.layer_name
 
 
 @pytest.mark.parametrize("model_type", ["glm_loop_text", "glm_moe_dsa", "deepseek_v32"])

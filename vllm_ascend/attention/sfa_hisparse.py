@@ -904,7 +904,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
         staged, staged_table, req_ids = self.index_group.stage_prefill_rows(self.index_group_index, host, metadata)
         nonnegative = logical.clamp_min(0)
         block_ids = nonnegative.to(torch.int64) // metadata.block_size
-        request_tables = staged_table[req_ids[: logical.shape[0]].to(torch.int64)]
+        # Masked padding can have a negative request ID after subtracting
+        # the decode count. Use a safe table row before restoring the -1 mask.
+        request_tables = staged_table[req_ids[: logical.shape[0]].clamp_min(0).to(torch.int64)]
         physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
         physical = physical + nonnegative % metadata.block_size
         return staged, physical.masked_fill(logical < 0, -1).to(torch.int32)

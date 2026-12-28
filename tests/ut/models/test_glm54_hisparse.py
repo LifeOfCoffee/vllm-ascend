@@ -116,7 +116,8 @@ def test_hisparse_preserves_glm54_indexer_math(monkeypatch):
     assert (impl.is_rope_neox_style, impl.use_torch_npu_lightning_indexer) == (False, True)
 
 
-def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(monkeypatch):
+@pytest.mark.parametrize("padded", [False, True])
+def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(monkeypatch, padded):
     monkeypatch.setattr(torch_npu, "npu_attention_update", cpu_attention_update, raising=False)
     q = torch.zeros(3, 2, 512, dtype=torch.bfloat16)
     qr = torch.zeros(3, 2, 64, dtype=torch.bfloat16)
@@ -128,9 +129,11 @@ def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(mon
     host = torch.zeros(2, 128, 656, dtype=torch.int8)
     hot = host.clone()
     staged = host.clone()
+    # A padding sentinel of -1 becomes -2 after removing the decode request.
+    req_ids = torch.tensor([0, -2 if padded else 0], dtype=torch.int32)
     group = NS(
         physical_kv_cache=Mock(return_value=hot),
-        stage_prefill_rows=Mock(return_value=(staged, torch.tensor([[1, 0]]), torch.tensor([0, 0]))),
+        stage_prefill_rows=Mock(return_value=(staged, torch.tensor([[1, 0]]), req_ids)),
     )
     cache = NS(runtime=NS(host_cache=host), swap_in=Mock(side_effect=AssertionError("second swap")))
     physical_calls = []
@@ -146,7 +149,7 @@ def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(mon
         num_prefills=1,
         block_size=128,
         prefill=NS(host_staging_plan=NS(block_size=128)),
-        prefill_valid_token_mask=None,
+        prefill_valid_token_mask=torch.tensor([[True], [True], [False]]) if padded else None,
     )
     saved = torch.tensor([[4, 8, -1]], dtype=torch.int32)
     selected = torch.tensor([[1, 2, -1], [0, 128, -1], [0, 129, -1]], dtype=torch.int32)
@@ -172,7 +175,8 @@ def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(mon
     torch.testing.assert_close(physical_calls[0][1], saved)
     assert physical_calls[0][2]["indices_are_mapped"] is True
     assert all(call[2]["return_lse"] for call in physical_calls)
-    torch.testing.assert_close(physical_calls[1][1], torch.tensor([[128, 0, -1], [128, 1, -1]], dtype=torch.int32))
+    last = [-1, -1, -1] if padded else [128, 1, -1]
+    torch.testing.assert_close(physical_calls[1][1], torch.tensor([[128, 0, -1], last], dtype=torch.int32))
     cache.swap_in.assert_not_called()
     group.stage_prefill_rows.assert_called_once()
     args = group.stage_prefill_rows.call_args.args

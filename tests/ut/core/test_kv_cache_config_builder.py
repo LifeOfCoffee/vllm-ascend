@@ -30,7 +30,14 @@ from vllm.v1.core.kv_cache_planning import (
     _max_memory_usage_bytes_from_groups,
     _pool_bytes_per_block_from_builder,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, MambaSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroupRole,
+    KVCacheTensor,
+    MambaSpec,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -677,6 +684,26 @@ def test_core_placement_uses_selected_host_pool(monkeypatch, model_type, shared)
     monkeypatch.setattr(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", place_in_core)
     assert AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, groups, 16) is expected
     assert not share_host_pool_for_planning.get()
+
+
+def test_hisparse_checks_host_backing_independently_of_device_pool(monkeypatch):
+    runtime = make_hisparse_runtime("glm_loop_text")
+    host = KVCacheTensor(size=128, layers=["main"], layer_stride=0, block_stride=64, host_resident=True)
+    window = KVCacheTensor(size=1024, layers=["window"], layer_stride=0, block_stride=64)
+    plan = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_groups=[],
+        kv_cache_tensors=[host, replace(host, layers=["other"]), window],
+        hisparse_host_num_blocks=2,
+        hisparse_host_block_stride=64,
+    )
+    monkeypatch.setattr(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", lambda *_: plan)
+    builder = AscendKVCacheConfigBuilder()
+    # Two views of the same backing fit exactly. The larger window lives on device.
+    assert builder.get_kv_cache_config_from_groups(runtime, [], 16) is plan
+    plan.kv_cache_tensors[1] = replace(plan.kv_cache_tensors[1], size=129)
+    with pytest.raises(ValueError, match="129 bytes exceeds planned capacity of 128 bytes"):
+        builder.get_kv_cache_config_from_groups(runtime, [], 16)
 
 
 @pytest.mark.parametrize("draft_sharded", [True, False])

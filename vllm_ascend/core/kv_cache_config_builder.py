@@ -354,6 +354,18 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
             if hisparse_enabled:
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+                blocks = config.hisparse_host_num_blocks
+                stride = config.hisparse_host_block_stride
+                if blocks is not None and stride is not None:
+                    # Host descriptors share one backing. Check each declared size
+                    # against the host plan before workers map it, ignoring device views.
+                    capacity = blocks * stride
+                    for tensor in config.kv_cache_tensors:
+                        if tensor.host_resident and tensor.size > capacity:
+                            raise ValueError(
+                                f"HiSparse host allocation of {tensor.size} bytes exceeds planned capacity "
+                                f"of {capacity} bytes ({blocks} blocks of {stride} bytes)"
+                            )
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
             legacy_groups = [legacy_group_view(group) for group in kv_cache_groups]
             config = None

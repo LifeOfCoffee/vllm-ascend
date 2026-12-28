@@ -1,18 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy
 
 import torch
 import torch.nn.functional as F
 from vllm.forward_context import get_forward_context
 
-from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
+from vllm_ascend.attention.indexer import (
+    AscendHiSparseIndexerBackend,
+    AscendHiSparseIndexerMetadataBuilder,
+    AscendSFAIndexerBackend,
+    AscendSFAIndexerMetadataBuilder,
+)
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
+from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl, AscendHiSparseMetadata, AscendHiSparseMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl, AscendSFAMetadata, AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, PreprocessType, merge_prefill_chunks
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import compact_c8_indices
+from vllm_ascend.models.glm54 import catlass
 from vllm_ascend.models.glm54.quantization import Glm54MXFP8KVProjection
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 
@@ -54,6 +64,12 @@ def _sfa_indices(indices: torch.Tensor) -> torch.Tensor:
     return indices.unsqueeze(1)
 
 
+def _window_indices(positions, window_size):
+    start = (positions + 1 - window_size).clamp_min(0)
+    local = start[:, None] + torch.arange(window_size, device=positions.device, dtype=torch.int32)
+    return local.masked_fill(local > positions[:, None], -1)
+
+
 class _LoopIndices:
     """Keep only the current anchor's selection and the common window for one forward."""
 
@@ -68,9 +84,7 @@ class _LoopIndices:
         key = (id(metadata.positions), count, window_size)
         if self.key != key:
             self.positions = positions = metadata.positions[:count].to(torch.int32)
-            start = (positions + 1 - window_size).clamp_min(0)
-            local = start[:, None] + torch.arange(window_size, device=positions.device, dtype=torch.int32)
-            self.local = _sfa_indices(local.masked_fill(local > positions[:, None], -1))
+            self.local = _sfa_indices(_window_indices(positions, window_size))
             self.key = key
             self.selected = None
         # Layers between two full indexers share the same retained Top-K buffer.
@@ -97,18 +111,26 @@ def _uses_model_rope(vllm_config):
     return "mrope_section" in (vllm_config.model_config.hf_text_config.rope_parameters or {})
 
 
-class Glm54IndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+class _Glm54RoPEMixin:
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
         self.use_rope = self.use_rope and not _uses_model_rope(vllm_config)
 
 
-class Glm54IndexerBackend(AscendSFAIndexerBackend):
+class Glm54IndexerMetadataBuilder(_Glm54RoPEMixin, AscendSFAIndexerMetadataBuilder):
+    pass
+
+
+class _Glm54IndexerMixin:
+    """Keep GLM-5.4 scoring independent of the cache writer and metadata builder."""
+
     def __init__(self, vllm_indexer, qk_rope_head_dim):
         super().__init__(vllm_indexer, qk_rope_head_dim)
         self.is_rope_neox_style = False
         self.use_torch_npu_lightning_indexer = True
 
+
+class Glm54IndexerBackend(_Glm54IndexerMixin, AscendSFAIndexerBackend):
     @classmethod
     def supports_fused_cache_store(cls) -> bool:
         return True
@@ -118,10 +140,8 @@ class Glm54IndexerBackend(AscendSFAIndexerBackend):
         return Glm54IndexerMetadataBuilder
 
 
-class Glm54SFAMetadataBuilder(AscendSFAMetadataBuilder):
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
-        self.use_rope = self.use_rope and not _uses_model_rope(vllm_config)
+class Glm54SFAMetadataBuilder(_Glm54RoPEMixin, AscendSFAMetadataBuilder):
+    pass
 
 
 class Glm54SFABackend(AscendSFABackend):
@@ -140,9 +160,7 @@ class Glm54SFABackend(AscendSFABackend):
         return Glm54SFAImpl
 
 
-class Glm54SFAImpl(AscendSFAImpl):
-    """The first pass owns the projections and the Top-K reused by later passes."""
-
+class _Glm54SFAMixin:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         scheme = self._get_layer_quant_method(self.kv_b_proj)
@@ -152,6 +170,17 @@ class Glm54SFAImpl(AscendSFAImpl):
     def retain_loop_topk(self) -> None:
         """Save this anchor's selection for the later passes sharing its buffer."""
         self.use_index_cache = True
+
+    def _project_native_qkv(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.fused_qkv_a_proj is not None and self.q_a_layernorm is not None
+        q_c, kv = self.fused_qkv_a_proj(hidden_states)[0].split(
+            (self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim), dim=-1
+        )
+        return self.q_a_layernorm(q_c), kv
+
+
+class Glm54SFAImpl(_Glm54SFAMixin, AscendSFAImpl):
+    """The first pass owns the projections and the Top-K reused by later passes."""
 
     def get_loop_topk(self, positions: torch.Tensor) -> torch.Tensor:
         """Read the retained selection without modifying the shared buffer."""
@@ -173,11 +202,7 @@ class Glm54SFAImpl(AscendSFAImpl):
             )
             return q_latent, q_rope
 
-        assert self.fused_qkv_a_proj is not None and self.q_a_layernorm is not None
-        q_c, kv = self.fused_qkv_a_proj(hidden_states)[0].split(
-            (self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim), dim=-1
-        )
-        q_c = self.q_a_layernorm(q_c)
+        q_c, kv = self._project_native_qkv(hidden_states)
         kv_outputs = self.exec_kv(kv, cos, sin, cache, slots, metadata)
         q_latent, q_rope = self._q_proj_and_k_up_proj(q_c)
         q_rope = self.rope_single(q_rope, cos, sin)
@@ -226,6 +251,173 @@ class Glm54SFAImpl(AscendSFAImpl):
         window = attend_bank(window_cache, local, window_metadata)
         latent = _merge_banks(first, window, window_metadata.cum_query_lens)
         self._finalize_o_proj(self._v_up_proj(latent), output[:count])
+        output[count:].zero_()
+        return output
+
+
+class Glm54HiSparseIndexerMetadataBuilder(_Glm54RoPEMixin, AscendHiSparseIndexerMetadataBuilder):
+    pass
+
+
+class Glm54HiSparseIndexerBackend(_Glm54IndexerMixin, AscendHiSparseIndexerBackend):
+    @staticmethod
+    def get_builder_cls():
+        return Glm54HiSparseIndexerMetadataBuilder
+
+
+class Glm54HiSparseMetadataBuilder(_Glm54RoPEMixin, AscendHiSparseMetadataBuilder):
+    pass
+
+
+class Glm54HiSparseSFABackend(Glm54SFABackend):
+    @staticmethod
+    def get_builder_cls():
+        return Glm54HiSparseMetadataBuilder
+
+    @staticmethod
+    def get_impl_cls():
+        return Glm54HiSparseImpl
+
+
+class Glm54HiSparseImpl(_Glm54SFAMixin, AscendHiSparseImpl):
+    has_kv_reuse_cache = False
+    _loop_decode_kv: tuple[torch.Tensor, torch.Tensor, bool] | None = None
+    _qsfa_op: Callable | None = None
+    _qsmla_csa_op: Callable | None = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.c8_cache_dtype != torch.float8_e4m3fn or self.num_heads not in (8, 64):
+            return
+        from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+
+        if not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
+            return
+        self._qsfa_op = catlass.load_op("quant_sparse_flash_attention")
+        self._qsmla_csa_op = catlass.load_op("mixed_quant_sparse_flash_mla")
+
+    def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
+        self._loop_decode_kv = None
+        if (
+            self._qsfa_op is not None
+            and attn_metadata is not None
+            and self.index_group_index == 0
+            and attn_metadata.c8_overlap
+        ):
+            # QSFA needs the complete refill, including the decode prefix of mixed batches.
+            attn_metadata = copy(attn_metadata)
+            attn_metadata.c8_overlap = False
+        return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
+
+    def _attention_physical(
+        self,
+        query,
+        query_rope,
+        packed_cache,
+        physical_topk,
+        *,
+        indices_are_mapped=False,
+        lengths=None,
+        overlap_inputs=None,
+    ):
+        # Only C8 decode supplies lengths. Staged prefill can follow in the same batch.
+        if self.has_kv_reuse_cache and lengths is not None:
+            self._loop_decode_kv = (packed_cache, physical_topk, indices_are_mapped)
+        if self._qsfa_op is not None and lengths is not None and overlap_inputs is None:
+            result = catlass.try_qsfa(
+                self._qsfa_op, query, query_rope, packed_cache, physical_topk, indices_are_mapped, self.scale
+            )
+            if result is not None:
+                return result
+        return super()._attention_physical(
+            query,
+            query_rope,
+            packed_cache,
+            physical_topk,
+            indices_are_mapped=indices_are_mapped,
+            lengths=lengths,
+            overlap_inputs=overlap_inputs,
+        )
+
+    def _run_paged_prefill(
+        self, query, query_rope, logical_topk, metadata, query_ends, key_lengths, kv_cache, block_table
+    ):
+        if self._qsfa_op is not None and query_rope is not None:
+            count = metadata.num_actual_tokens - metadata.num_decode_tokens
+            result = catlass.try_qsfa_prefill(
+                self._qsfa_op,
+                query[:count],
+                query_rope[:count],
+                kv_cache[0],
+                block_table,
+                logical_topk[:count],
+                metadata,
+                self.scale,
+            )
+            if result is not None:
+                return result
+        return super()._run_paged_prefill(
+            query, query_rope, logical_topk, metadata, query_ends, key_lengths, kv_cache, block_table
+        )
+
+    def _stage_prefill_pages(self, metadata):
+        host = self.hisparse_cache.runtime.host_cache
+        host = host.view(-1, metadata.prefill.host_staging_plan.block_size, host.shape[-1])
+        return self.index_group.stage_prefill_rows(self.index_group_index, host, metadata)
+
+    def _stage_prefill_topk(self, logical, metadata):
+        staged, staged_table, req_ids = self._stage_prefill_pages(metadata)
+        nonnegative = logical.clamp_min(0)
+        block_ids = nonnegative.to(torch.int64) // metadata.block_size
+        # Masked padding can have a negative request ID after subtracting
+        # the decode count. Use a safe table row before restoring the -1 mask.
+        request_tables = staged_table[req_ids[: logical.shape[0]].clamp_min(0).to(torch.int64)]
+        physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
+        physical = physical + nonnegative % metadata.block_size
+        return staged, physical.masked_fill(logical < 0, -1).to(torch.int32)
+
+    def forward_window(
+        self,
+        hidden_states: torch.Tensor,
+        window_cache: tuple[torch.Tensor, ...],
+        window_metadata: AscendSFAMetadata,
+        output: torch.Tensor,
+        *,
+        main_metadata: AscendHiSparseMetadata,
+        slots: torch.Tensor,
+        attend: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        """Project and write only the local window. Main owns the HiSparse swap state."""
+        count = window_metadata.num_actual_tokens
+        cos, sin = main_metadata.cos[:count], main_metadata.sin[:count]
+        # Bypass the HiSparse Main write target. Loop2 owns SWA slots and reuses Loop1's Top-K.
+        if self.preprocess_type == PreprocessType.PROLOG_V3:
+            _, q_latent, q_rope, _ = AscendSFAImpl._sfa_preprocess_prolog_v3(
+                self,
+                hidden_states[:count],
+                window_cache,
+                cos,
+                sin,
+                slots,
+                attn_metadata=window_metadata,
+                use_indexer=False,
+            )
+        else:
+            q_c, kv = self._project_native_qkv(hidden_states[:count])
+            _, _, _, payload = self._native_c8_kv(kv, cos, sin, window_cache, slots, window_metadata)
+            valid = (
+                main_metadata.query_start_loc[-1:] if getattr(main_metadata, "hisparse_for_capture", False) else None
+            )
+            cache_ops.scatter_packed_kv(
+                payload, payload[:, :0], window_cache[0].squeeze(2).view(torch.uint8), slots, valid
+            )
+            q_latent, q_rope = self._q_proj_and_k_up_proj(q_c)
+            q_rope = self.rope_single(q_rope, cos, sin)
+        self._prefetch_o_proj_in_preprocess()
+        self._prefetch_o_proj_before_attention(main_metadata)
+        indices = self._get_indexcache_topk_indices(count).squeeze(1)
+        result = attend(q_latent, q_rope, indices)
+        self._finalize_o_proj(self._v_up_proj(result), output[:count])
         output[count:].zero_()
         return output
 

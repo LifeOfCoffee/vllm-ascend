@@ -696,3 +696,50 @@ def build_urma_descriptors(source, destination, counts, bank, bindings, layouts,
         packet.bins,
         max(8, triton.next_power_of_2(packet.bins)),
     )
+
+
+@triton.jit
+def _pack_c8_gather_plan_kernel(
+    plan_ptr, slots_ptr, source_ptr, target_ptr, counts_ptr, TOPK: tl.constexpr, STRIDE: tl.constexpr
+):
+    row = tl.program_id(0)
+    col = tl.arange(0, TOPK)
+    ref = tl.load(plan_ptr + row * STRIDE + col)
+    slot = tl.load(slots_ptr + row * TOPK + col)
+
+    # C8 encodes a single writer as h, duplicate readers as -2-h and hits as -1.
+    read_host = (ref != -1) & (slot >= 0)
+    flag = read_host.to(tl.int32)
+    count = tl.sum(flag, axis=0)
+    rank = tl.cumsum(flag, axis=0)
+    # Stable partition, with a unique output column for every input including padding.
+    pos = tl.where(read_host, rank - 1, count + col - rank)
+    # The DSL masks attention by source ID even for hits, which read only from Hot.
+    source = tl.where(read_host, tl.where(ref >= 0, ref, -2 - ref), tl.where(slot >= 0, 0, -1))
+    # Duplicate readers attend from Host but must never race the designated writer.
+    target = tl.where(ref < -1, -1, slot)
+    tl.store(source_ptr + row * TOPK + pos, source)
+    tl.store(target_ptr + row * TOPK + pos, target)
+    tl.store(counts_ptr + row, count)
+
+
+def pack_c8_gather_plan(plan: torch.Tensor, slots: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Partition mapped C8 selections into Host reads and Hot hits without changing the shared Top-K."""
+    rows, topk = slots.shape
+    if (
+        topk != 2048
+        or not rows
+        or plan.ndim != 2
+        or plan.shape[0] != rows
+        or plan.shape[1] < topk
+        or plan.dtype != torch.int32
+        or slots.dtype != torch.int32
+        or plan.device != slots.device
+        or not plan.is_contiguous()
+        or not slots.is_contiguous()
+    ):
+        raise ValueError("Expected contiguous int32 C8 plans and [T, 2048] physical slots on one device")
+    source, target = torch.empty_like(slots), torch.empty_like(slots)
+    counts = slots.new_empty(rows)
+    _pack_c8_gather_plan_kernel[(rows,)](plan, slots, source, target, counts, TOPK=topk, STRIDE=plan.shape[1])
+    return source, target, counts

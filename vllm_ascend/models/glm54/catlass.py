@@ -5,19 +5,23 @@
 from collections.abc import Callable
 from functools import lru_cache
 from importlib import import_module
+from weakref import ReferenceType, ref
 
 import torch
 import torch.nn.functional as F
 from vllm.logger import logger
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view, map_c8_physical_indices
+from vllm_ascend.hisparse.cache_ops import HOST_PLAN_BITMAP_WORDS
 from vllm_ascend.models.glm54.config import GLM54_INDEX_TOPK
+from vllm_ascend.ops.triton.hisparse import pack_c8_gather_plan
 
 _PAGE = 128
 _HEADS = 64
+_MAX_HOST_PAGES = 16385
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=3)
 def load_op(name: str) -> Callable | None:
     """Resolve the optional wheel before selecting the refill path or capturing a graph."""
     try:
@@ -26,6 +30,13 @@ def load_op(name: str) -> Callable | None:
         # FlashInfer also exposes the Python entry without its optional DSL.
         # Resolve both before a launch can advance HiSparse residency.
         import_module("catlass.tla")
+        if name == "mixed_qsfa_gather":
+            # The generic dispatcher marks this op NOT_CAPTURABLE. Use the same
+            # exported launch as capture_full_miss_graph, without nesting graphs.
+            if import_module("flashinfer.config").jit_disabled():
+                return None
+            kernels = import_module("flashinfer.catlass_dsl.models.glm_v5.mixed_qsfa_gather.kernels")
+            return kernels.run_full_miss_fused
         return getattr(glm_v5, name)
     except (ImportError, AttributeError, OSError) as error:
         logger.warning_once(
@@ -56,6 +67,74 @@ def _pack_query(q, rope):
     if q.shape[1] != _HEADS:
         query = F.pad(query, (0, 0, 0, _HEADS - q.shape[1]))
     return query
+
+
+class QSFAGather:
+    """Fuse the C8 leader's mapped Host reads, Hot writes and first-pass attention."""
+
+    def __init__(self, op: Callable):
+        self.op = op
+        self._host: ReferenceType[torch.Tensor] | None = None
+        self._warmed: set[int] = set()
+        self._keepalive: list = []
+
+    def __call__(self, q, rope, cache, slots, plan, host, scale):
+        if not _supported_query(q, rope):
+            return None
+        rows = q.shape[0]
+        # The bound Host view carries the registered NPU address, including its layer offset.
+        if (
+            host.device != q.device
+            or host.dtype != torch.float8_e4m3fn
+            or host.shape[1:] != (1, C8_ROW_BYTES)
+            or not host.is_contiguous()
+            or not 0 < host.shape[0] <= _MAX_HOST_PAGES * _PAGE
+            or host.shape[0] % _PAGE
+            or cache.device != q.device
+            or cache.dtype != host.dtype
+            or cache.ndim != 3
+            or cache.shape[-1] != C8_ROW_BYTES
+            or slots.shape != (rows, GLM54_INDEX_TOPK)
+            or plan.shape != (rows, GLM54_INDEX_TOPK + HOST_PLAN_BITMAP_WORDS)
+            or slots.device != q.device
+        ):
+            return None
+        # The resolver already mapped the slots across interleaved pages. Preserve
+        # the physical gaps and alias the actual allocation for in-place refill.
+        flat, _, _, _ = c8_storage_view(cache)
+        if flat.shape[0] % _PAGE:
+            return None
+        hot = flat.view(torch.uint8).view(-1, _PAGE, 1, C8_ROW_BYTES)
+
+        capturing = torch.npu.is_current_stream_capturing()
+        if self._host is None or self._host() is not host:
+            # Rebinding invalidates the old graphs. Never reuse their warmup state or buffers.
+            self._host = ref(host)
+            self._warmed.clear()
+            self._keepalive.clear()
+        if capturing and rows not in self._warmed:
+            return None
+
+        source, target, counts = pack_c8_gather_plan(plan, slots)
+        # Use the wheel's graph launch directly inside the caller's ACLGraph.
+        # Keep padded queries, scratch, outputs and executors alive across DSL cache eviction.
+        out = self.op(
+            torch.cat((q, rope), dim=-1),
+            host.data_ptr(),
+            host.shape[0],
+            hot,
+            source,
+            target,
+            miss_counts=counts,
+            softmax_scale=scale,
+            sparse_mode=0,
+            decode_batch=True,
+            keepalive=self._keepalive if capturing else None,
+        )
+        if not capturing:
+            self._warmed.add(rows)
+        # The DSL caches its output by input addresses. Give each caller independent storage.
+        return out.clone(memory_format=torch.contiguous_format)
 
 
 def _history_pages(q, cache, slots, mapped):

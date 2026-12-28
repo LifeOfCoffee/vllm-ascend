@@ -283,6 +283,7 @@ class Glm54HiSparseImpl(_Glm54SFAMixin, AscendHiSparseImpl):
     has_kv_reuse_cache = False
     _loop_decode_kv: tuple[torch.Tensor, torch.Tensor, bool] | None = None
     _qsfa_op: Callable | None = None
+    _qsfa_gather: catlass.QSFAGather | None = None
     _qsmla_csa_op: Callable | None = None
 
     def __init__(self, *args, **kwargs):
@@ -295,16 +296,21 @@ class Glm54HiSparseImpl(_Glm54SFAMixin, AscendHiSparseImpl):
             return
         self._qsfa_op = catlass.load_op("quant_sparse_flash_attention")
         self._qsmla_csa_op = catlass.load_op("mixed_quant_sparse_flash_mla")
+        if self.index_group_index == 0 and self.ascend_hisparse_cache_handle is not None:
+            gather = catlass.load_op("mixed_qsfa_gather")
+            if gather is not None:
+                self._qsfa_gather = catlass.QSFAGather(gather)
 
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
         self._loop_decode_kv = None
         if (
-            self._qsfa_op is not None
+            (self._qsfa_op is not None or self._qsfa_gather is not None)
             and attn_metadata is not None
             and self.index_group_index == 0
             and attn_metadata.c8_overlap
+            and (self._qsfa_gather is None or attn_metadata.num_prefills)
         ):
-            # QSFA needs the complete refill, including the decode prefix of mixed batches.
+            # Paged QSFA needs a completed refill. Only pure decode can consume the leader's overlap plan.
             attn_metadata = copy(attn_metadata)
             attn_metadata.c8_overlap = False
         return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
@@ -323,7 +329,17 @@ class Glm54HiSparseImpl(_Glm54SFAMixin, AscendHiSparseImpl):
         # Only C8 decode supplies lengths. Staged prefill can follow in the same batch.
         if self.has_kv_reuse_cache and lengths is not None:
             self._loop_decode_kv = (packed_cache, physical_topk, indices_are_mapped)
-        if self._qsfa_op is not None and lengths is not None and overlap_inputs is None:
+        if overlap_inputs is not None and self._qsfa_gather is not None and indices_are_mapped:
+            result = self._qsfa_gather(query, query_rope, packed_cache, physical_topk, *overlap_inputs, self.scale)
+            if result is not None:
+                return result
+        # Followers have already waited for their own refill. A pending leader plan
+        # must go to native overlap if the fused kernel cannot consume it.
+        if (
+            self._qsfa_op is not None
+            and lengths is not None
+            and (overlap_inputs is None or self.index_group_index != 0)
+        ):
             result = catlass.try_qsfa(
                 self._qsfa_op, query, query_rope, packed_cache, physical_topk, indices_are_mapped, self.scale
             )

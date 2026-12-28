@@ -112,6 +112,36 @@ batches. Rounding to nearest avoids halving parallelism on lower-core SKUs
 `ceil_div(topk, block)` avoids empty tiles and limits repeated per-program
 `counts` prefix scans.
 
+### `pack_c8_gather_plan`
+
+GLM-5.4 uses this adapter before FlashInfer Ascend `mixed_qsfa_gather` on
+Ascend 950. It runs on the current stream for eager decode and during ACLGraph
+capture after warmup. Each Triton program processes one query. The grid size
+changes with the batch. The Top-K width and the plan stride are compile-time
+constants for the C8 layout.
+
+| Tensor | Direction | Shape | Type | Meaning |
+| --- | --- | --- | --- | --- |
+| `plan` | Input | `[T, 2056]` | INT32 | Resolver tags followed by eight bitmap words |
+| `slots` | Input | `[T, 2048]` | INT32 | Physical rows including interleaved page gaps |
+| `source` | Output | `[T, 2048]` | INT32 | Host rows, zero for Hot hits and -1 for padding |
+| `target` | Output | `[T, 2048]` | INT32 | Physical rows, with -1 suppressing duplicate writes and padding |
+| `counts` | Output | `[T]` | INT32 | Host reads per query, including duplicate readers |
+
+Both inputs are contiguous on the same NPU. A nonnegative tag `h` requests
+a Host read and a write to Hot. A tag of `-2-h` reads the same Host row
+without writing. A tag of `-1` selects a Hot hit when its slot is valid.
+A prefix sum partitions the selection into Host reads followed by hits and
+padding. This preserves repeated contributions to softmax while keeping one
+writer per missing row, including across queries in a request. The original
+selection remains available to later passes.
+
+The first-pass group leader uses the wheel's `run_full_miss_fused` entry
+inside the existing graph. Its registered Host mapping and Hot storage must
+stay bound for the graph lifetime. The launch consumes current plan contents
+on each replay. A cold capture or unsupported layout retains native C8
+overlap. Prefetched followers run attention on their resident rows.
+
 ### `gather_rows_kernel`
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
@@ -284,6 +314,10 @@ The PR integration test replays a graph across the 65,536-entry boundary.
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse.py -k urma
 pytest -sv tests/e2e/pull_request/one_card/test_hisparse_integration.py -k urma_triton_descriptors
 ```
+
+The C8 plan test compares exact integer outputs on replay for zero to 2048
+misses. With the GLM V5 wheel installed, the fused gather test also checks
+uniform attention, duplicate readers, idle replay and byte-exact Hot writes.
 
 The operator suite covers compact and masked refill, page gaps, padding, changing
 Graph inputs, batched, direct and sorted written-slot invalidation, packed KV write/read,

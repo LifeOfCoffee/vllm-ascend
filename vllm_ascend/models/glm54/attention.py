@@ -3,11 +3,13 @@
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy
 
 import torch
 import torch.nn.functional as F
 from vllm.forward_context import get_forward_context
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.indexer import (
     AscendHiSparseIndexerBackend,
     AscendHiSparseIndexerMetadataBuilder,
@@ -21,6 +23,7 @@ from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, PreprocessType, merg
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import compact_c8_indices
+from vllm_ascend.models.glm54 import catlass
 from vllm_ascend.models.glm54.quantization import Glm54MXFP8KVProjection
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 
@@ -276,9 +279,30 @@ class Glm54HiSparseSFABackend(Glm54SFABackend):
 class Glm54HiSparseImpl(_Glm54SFAMixin, AscendHiSparseImpl):
     has_kv_reuse_cache = False
     _loop_decode_kv: tuple[torch.Tensor, torch.Tensor, bool] | None = None
+    _qsfa_op: Callable | None = None
+    _qsmla_csa_op: Callable | None = None
+    _decode_qsfa: Callable | None = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.c8_cache_dtype != torch.float8_e4m3fn or self.num_heads not in (8, 64):
+            return
+        fusion = get_ascend_config().ascend_fusion_config
+        if fusion.fusion_ops_catlass_qsfa:
+            self._qsfa_op = catlass.load_op("quant_sparse_flash_attention")
+        if fusion.fusion_ops_catlass_qsmla_csa:
+            self._qsmla_csa_op = catlass.load_op("mixed_quant_sparse_flash_mla")
 
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
         self._loop_decode_kv = None
+        self._decode_qsfa = None
+        if self._qsfa_op is not None and attn_metadata is not None and not attn_metadata.num_prefills:
+            self._decode_qsfa = self._qsfa_op
+            if self.index_group_index == 0 and attn_metadata.c8_overlap:
+                # QSFA reads resident KV only. Ask the group leader to complete
+                # refill before attention, without mutating shared batch metadata.
+                attn_metadata = copy(attn_metadata)
+                attn_metadata.c8_overlap = False
         return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
     def _attention_physical(
@@ -295,6 +319,12 @@ class Glm54HiSparseImpl(_Glm54SFAMixin, AscendHiSparseImpl):
         # Only C8 decode supplies lengths. Staged prefill can follow in the same batch.
         if self.has_kv_reuse_cache and lengths is not None:
             self._loop_decode_kv = (packed_cache, physical_topk, indices_are_mapped)
+        if self._decode_qsfa is not None and lengths is not None and overlap_inputs is None:
+            result = catlass.try_qsfa(
+                self._decode_qsfa, query, query_rope, packed_cache, physical_topk, indices_are_mapped, self.scale
+            )
+            if result is not None:
+                return result
         return super()._attention_physical(
             query,
             query_rope,

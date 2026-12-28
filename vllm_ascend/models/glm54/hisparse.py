@@ -12,6 +12,7 @@ from vllm_ascend.hisparse.c8 import (
     physical_slot_tables,
 )
 from vllm_ascend.models.glm54.attention import _merge_banks
+from vllm_ascend.models.glm54.catlass import try_qsmla_csa
 
 
 def make_two_bank_attention(source, kv_cache, metadata, table, window):
@@ -37,6 +38,20 @@ def make_two_bank_attention(source, kv_cache, metadata, table, window):
                 metadata=metadata,
                 physical_selection=impl._loop_decode_kv,
             )
+        if impl._qsmla_csa_op is not None:
+            result = try_qsmla_csa(
+                impl._qsmla_csa_op,
+                q_latent,
+                q_rope,
+                impl._loop_decode_kv,
+                metadata,
+                kv_cache[0],
+                table,
+                window,
+                impl.scale,
+            )
+            if result is not None:
+                return result
         packed = kv_cache[0].squeeze(2)
         batches = _hisparse_two_bank_batches(impl, q_latent, q_rope, indices, metadata, packed, table, window)
         return _run_two_bank_attention(batches, window, impl.scale, impl.sfa_qsfa_tile_size)

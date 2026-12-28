@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+
+import sys
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import torch
+
+from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
+from vllm_ascend.models.glm54 import catlass
+from vllm_ascend.models.glm54.attention import Glm54HiSparseImpl
+from vllm_ascend.models.glm54.hisparse import make_two_bank_attention
+
+
+class TestGlm54Catlass(unittest.TestCase):
+    def setUp(self):
+        self.query = torch.ones(3, 8, 512, dtype=torch.bfloat16)
+        self.rope = torch.full((3, 8, 64), 2, dtype=torch.bfloat16)
+        self.history = torch.zeros(2, 2, 128, 656, dtype=torch.float8_e4m3fn)[:, 1]
+        self.slots = torch.full((3, 2048), -1, dtype=torch.int32)
+        self.slots[0, :4] = torch.tensor([127, -1, 128, 128])
+        self.slots[1, 0] = 1
+        self.window = torch.zeros(4, 128, 1, 656, dtype=torch.float8_e4m3fn)
+        self.table = torch.tensor([[0, 3]], dtype=torch.int32)
+        self.meta = SimpleNamespace(
+            num_prefills=0,
+            num_decode_tokens=3,
+            c8_overlap=True,
+            pcp_partitioned=False,
+            req_id_per_token=torch.tensor([0, 0, 1], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+            seq_lens=torch.tensor([129], dtype=torch.int32),
+        )
+
+    @patch.object(catlass, "_supported_query", return_value=True)
+    def test_both_passes_keep_physical_rows_and_causal_window(self, _):
+        result = torch.ones(3, 64, 512, dtype=torch.bfloat16)
+        impl = Glm54HiSparseImpl.__new__(Glm54HiSparseImpl)
+        impl.c8_cache_dtype = self.history.dtype
+        impl.scale = 0.0625
+        impl.has_kv_reuse_cache = True
+        impl._decode_qsfa = Mock(return_value=(result, None))
+        impl._qsmla_csa_op = Mock(return_value=(result, None))
+        first = impl._attention_physical(self.query, self.rope, self.history, self.slots, lengths=(1, 1))
+        torch.testing.assert_close(first, self.query)
+        (query, kv, indices, pages, lengths), kwargs = impl._decode_qsfa.call_args
+        self.assertEqual(kv.data_ptr(), self.history.data_ptr())
+        self.assertEqual(kwargs["sparse_mode"], 0)
+        self.assertEqual(kwargs["softmax_scale"], impl.scale)
+        self.assertEqual(kwargs["backend"], "catlass_dsl")
+        torch.testing.assert_close(query[:, :8], torch.cat((self.query, self.rope), dim=-1))
+        self.assertEqual(pages[0, :4].tolist(), [0, -1, 2, 2])
+        self.assertEqual(indices[0, :4].tolist(), [127, 255, 256, 384])
+        self.assertEqual(lengths.tolist(), [2048 * 128] * 3)
+
+        attend = make_two_bank_attention(SimpleNamespace(impl=impl), (self.window,), self.meta, self.table, 128)
+        later = attend(self.query, self.rope, None)
+        torch.testing.assert_close(later[:2], self.query[:2])
+        self.assertFalse(later[2].any())
+        _, window, main, local_pages, main_pages, selected, ends, used = impl._qsmla_csa_op.call_args.args
+        self.assertIs(window, self.window)
+        self.assertEqual(main.data_ptr(), kv.data_ptr())
+        torch.testing.assert_close(main_pages, pages)
+        torch.testing.assert_close(selected, indices)
+        self.assertEqual(local_pages.tolist(), [[-1, 0], [0, 3], [-1, -1]])
+        self.assertEqual(ends.tolist(), [256, 129, 0])
+        self.assertEqual(used.tolist(), [2048 * 128, 2048 * 128, 0])
+        self.assertIs(impl._loop_decode_kv[1], self.slots)
+
+    def test_refill_selection_is_batch_local(self):
+        impl = Glm54HiSparseImpl.__new__(Glm54HiSparseImpl)
+        impl.index_group_index = 0
+        impl._qsfa_op = Mock()
+        with patch.object(AscendHiSparseImpl, "forward", side_effect=lambda *args: args[3]) as forward:
+            decode = impl.forward("main", None, None, self.meta)
+            self.assertFalse(decode.c8_overlap)
+            self.assertTrue(self.meta.c8_overlap)
+            self.assertIs(impl._decode_qsfa, impl._qsfa_op)
+            self.meta.num_prefills = 1
+            self.assertIs(impl.forward("main", None, None, self.meta), self.meta)
+            self.assertIsNone(impl._decode_qsfa)
+            self.assertEqual(forward.call_count, 2)
+
+    @patch.object(catlass, "_supported_query", return_value=True)
+    def test_unsupported_layout_and_launch_error(self, _):
+        op = Mock(side_effect=RuntimeError("launch failed"))
+        args = op, self.query, self.rope, self.history
+        self.assertIsNone(catlass.try_qsfa(*args, self.slots[:, :128], False, 0.125))
+        selection = self.history, self.slots, True
+        self.meta.num_prefills = 1
+        self.assertIsNone(
+            catlass.try_qsmla_csa(op, self.query, self.rope, selection, self.meta, self.window, self.table, 128, 0.125)
+        )
+        op.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "launch failed"):
+            catlass.try_qsfa(*args, self.slots, True, 0.125)
+        self.assertEqual(op.call_count, 1)
+
+    def test_missing_wheel_entry_leaves_other_pass_available(self):
+        qsfa = Mock()
+        wheel = SimpleNamespace(glm_v5=SimpleNamespace(quant_sparse_flash_attention=qsfa))
+        catlass.load_op.cache_clear()
+        self.addCleanup(catlass.load_op.cache_clear)
+        with patch.dict(sys.modules, {"flashinfer": wheel, "catlass.tla": None}):
+            self.assertIsNone(catlass.load_op("quant_sparse_flash_attention"))
+        catlass.load_op.cache_clear()
+        with patch.dict(sys.modules, {"flashinfer": wheel, "catlass.tla": Mock()}):
+            self.assertIsNone(catlass.load_op("mixed_quant_sparse_flash_mla"))
+            self.assertIs(catlass.load_op("quant_sparse_flash_attention"), qsfa)

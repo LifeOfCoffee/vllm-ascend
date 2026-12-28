@@ -38,6 +38,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
+| `ascend_fusion_config` | dict | `{}` | Select fused operators. See [CATLASS sparse attention](#catlass-sparse-attention). |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
@@ -529,6 +530,23 @@ An example of additional configuration is as follows:
     },
     "refresh": False
 }
+```
+
+### CATLASS sparse attention
+
+For GLM-5.4 local HiSparse decode on Ascend 950, set the following options independently under `ascend_fusion_config` in `--additional-config`.
+
+| Key | Type | Default | Effect when set to `true` |
+| --- | --- | --- | --- |
+| `fusion_ops_catlass_qsfa` | bool | `false` | Complete the HiSparse refill before running CATLASS QSFA on the first pass. |
+| `fusion_ops_catlass_qsmla_csa` | bool | `false` | Run CATLASS QSMLA CSA over the selected history and the 128-token window on later passes. |
+
+Install `flashinfer-ascend-a5[catlass-dsl]` with the GLM V5 operators. The tested combination is `flashinfer-ascend-a5==0.1.0.dev20261226+master.ce47a6f` and `ascend-catlass==2.3.0`.
+
+Both options require `--kv-cache-dtype fp8`, PCP and DCP of 1, and the corresponding `glm_v5` operator (`quant_sparse_flash_attention` or `mixed_quant_sparse_flash_mla`). The operator paths support 8 or 64 local query heads and 128-token pages. If the DSL or an entry is missing, vLLM Ascend logs a warning and uses native attention for that pass. Prefill, mixed batches and unsupported shapes keep their existing paths.
+
+```bash
+--additional-config '{"ascend_fusion_config":{"fusion_ops_catlass_qsfa":true,"fusion_ops_catlass_qsmla_csa":true}}'
 ```
 
 ### KV pipeline parallelism (KVPP)

@@ -279,7 +279,7 @@ class AscendCompilationConfig:
 
 @config
 class AscendFusionConfig:
-    """Configuration for controlling whether to use a fused operator gmmswigluquant.
+    """Configuration for selecting fused operators.
 
     Migrated to ``@config`` (pydantic dataclass): bool field gets lax coercion
     (``"false"``→False) and unknown keys are forbidden (``extra="forbid"``),
@@ -287,6 +287,8 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
+    fusion_ops_catlass_qsfa: bool = False
+    fusion_ops_catlass_qsmla_csa: bool = False
 
 
 @config(config=ConfigDict(frozen=True))
@@ -1292,6 +1294,10 @@ class AscendConfig:
         cache_dtype = getattr(cache_config, "cache_dtype", None)
         self.enable_sparse_sfa_turboquant = cache_dtype == "turboquant_4bit_nc" and use_sparse_sfa
         self.enable_sparse_sfa_c8 = vllm_config.cache_config.cache_dtype in ["fp8", "int8"] and use_sparse_sfa
+        fusion = self.ascend_fusion_config
+        if fusion.fusion_ops_catlass_qsfa or fusion.fusion_ops_catlass_qsmla_csa:
+            if cache_dtype != "fp8" or not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
+                raise ValueError("CATLASS QSFA and QSMLA CSA require FP8 KV on Ascend 950")
         indexer_kv_dtype = vc.attention_config.indexer_kv_dtype
         self.enable_sparse_li_c8 = indexer_kv_dtype in ("fp8", "int8") and use_sparse
         self.enable_sparse_li_c4 = indexer_kv_dtype == "mxfp4" and use_sparse

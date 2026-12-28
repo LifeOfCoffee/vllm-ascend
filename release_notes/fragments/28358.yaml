@@ -1,0 +1,10 @@
+pr: 28358
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 local HiSparse decode on Ascend 950 can use CATLASS for FP8 history
+      attention and for attention over both history and the sliding window.
+      Enable either pass with `fusion_ops_catlass_qsfa` or `fusion_ops_catlass_qsmla_csa`
+      under `ascend_fusion_config` with the FlashInfer Ascend CATLASS DSL extra installed.
+    model: GLM-5.4
+    hardware: [A5]

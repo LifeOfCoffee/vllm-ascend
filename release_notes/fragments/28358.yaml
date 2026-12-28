@@ -1,0 +1,10 @@
+pr: 28358
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 local HiSparse on Ascend 950 can now gather missing FP8 KV rows
+      during first-pass decode attention in eager mode and on ACLGraph replay.
+      The fused path is selected automatically when FlashInfer Ascend
+      provides the GLM V5 fused gather kernel.
+    model: GLM-5.4
+    hardware: [A5]

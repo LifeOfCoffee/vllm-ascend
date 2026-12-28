@@ -18,7 +18,7 @@ from vllm_ascend.hisparse.cache_ops import (
     scatter_packed_kv,
 )
 from vllm_ascend.hisparse.host_pool import allocate_mapped_host
-from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
+from vllm_ascend.ops.triton.hisparse import build_urma_descriptors, pack_c8_gather_plan
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 requires_950 = pytest.mark.skipif(not is_950(), reason="requires Ascend 950 (A5)")
@@ -395,3 +395,102 @@ def test_urma_descriptors_match_compact_plan(topk, case):
         assert torch.equal(lengths[:used], valid.int() * width)
         assert torch.equal(sources[:used][valid], expected_src[valid])
         assert torch.equal(targets[:used][valid], expected_dst[valid])
+
+
+@requires_950
+def test_c8_gather_plan_replays_host_reads_hits_and_padding():
+    # Per-column Host tags have a bitmap suffix. Slots are already physical, including HMA gaps.
+    slots = torch.full((3, 2048), -1, dtype=torch.int32, device="npu")
+    plan = slots.new_full((3, 2056), -1)
+    plan[:, 2048:].fill_(1)
+    pack_c8_gather_plan(plan, slots)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    try:
+        with torch.npu.graph(graph):
+            source, target, counts = pack_c8_gather_plan(plan, slots)
+        for misses in (0, 1, 127, 128, 129, 2048, 0):
+            refs = torch.full((3, 2048), -1, dtype=torch.int32)
+            physical = torch.full_like(refs, -1)
+            columns = torch.arange(2048, dtype=torch.int32)
+            physical[0] = 256 + columns
+            refs[0] = columns.flip(0)
+            refs[0, : 2048 - misses] = -1
+            # Two reads of the same cold row within a request and one in its next query.
+            physical[1, :4] = torch.IntTensor([4, 257, -1, 257])
+            refs[1, :4] = torch.IntTensor([-1, 400, -1, -402])
+            physical[2, 0], refs[2, 0] = 257, -402
+            plan[:, :2048].copy_(refs)
+            slots.copy_(physical)
+            graph.replay()
+            assert counts.cpu().tolist() == [misses, 2, 1]
+            assert source[1, :4].cpu().tolist() == [400, 400, 0, -1]
+            assert target[1, :4].cpu().tolist() == [257, -1, 4, -1]
+            assert source[2, 0].item() == 400 and target[2, 0].item() == -1
+            expected = torch.cat((refs[0, 2048 - misses :], torch.zeros(2048 - misses, dtype=torch.int32)))
+            torch.testing.assert_close(source[0].cpu(), expected)
+            torch.testing.assert_close(target[0].cpu(), physical[0].roll(misses))
+            torch.testing.assert_close(slots.cpu(), physical)
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
+
+
+@requires_950
+def test_glm54_mixed_qsfa_gather_graph_replay():
+    from vllm_ascend import vllm_ascend_C  # noqa: F401
+    from vllm_ascend.models.glm54 import catlass
+
+    op = catlass.load_op("mixed_qsfa_gather")
+    if op is None:
+        pytest.skip("Requires FlashInfer Ascend with GLM V5 mixed_qsfa_gather")
+    run = catlass.QSFAGather(op)
+    # Zero queries give uniform attention. Host rows contain 1 and Hot hits contain 4.
+    raw = torch.zeros(256, 656, dtype=torch.uint8)
+    raw[:, :512] = torch.ones(256, 512).to(torch.float8_e4m3fn).view(torch.uint8)
+    raw[:, 640:] = torch.ones(256, 4).view(torch.uint8)
+    backing = raw.repeat(2, 1).view(2, 2, 128, 656)
+    backing[..., :512] = torch.tensor([4.0]).to(torch.float8_e4m3fn).view(torch.uint8)
+    device = backing.npu()
+    cache = device[:, 1].view(torch.float8_e4m3fn)
+    q = torch.zeros(3, 8, 512, device="npu", dtype=torch.bfloat16)
+    plan = torch.full((3, 2056), -1, dtype=torch.int32, device="npu")
+    slots = plan.new_full((3, 2048), -1)
+    host = allocate_mapped_host(raw.shape, torch.float8_e4m3fn)
+    mapping = host._hisparse_registration
+    graph = None
+    try:
+        host.view(torch.uint8).copy_(raw)
+        mapped = torch.ops._C_ascend.hisparse_mapped_host_view(host.unsqueeze(1), mapping.address_of(host))
+
+        def forward():
+            return run(q, q[..., :64], cache, slots, plan, mapped, 1 / 24)
+
+        warmup = forward()
+        assert warmup is not None
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            out = forward()
+        assert out is not None
+        for slot in (256, 127):
+            device.copy_(backing)
+            plan[0, :3] = torch.IntTensor([-1, 128, -130]).npu()
+            slots[0, :3] = torch.IntTensor([0, slot, slot]).npu()
+            slots[1, 0] = 0
+            graph.replay()
+            expected = torch.tensor([2.0, 4.0, 0.0], dtype=q.dtype)
+            torch.testing.assert_close(out.cpu(), expected[:, None, None].expand(q.shape))
+            updated = backing.clone()
+            updated.view(-1, 656)[128 + slot] = raw[128]
+            torch.testing.assert_close(device.cpu(), updated, rtol=0, atol=0)
+            plan.fill_(-1)
+            slots.fill_(-1)
+            graph.replay()
+            assert not out.cpu().any()
+            torch.testing.assert_close(device.cpu(), updated, rtol=0, atol=0)
+    finally:
+        torch.npu.synchronize()
+        if graph is not None:
+            graph.reset()
+        mapping.close()

@@ -77,10 +77,12 @@ class TestGlm54Catlass(unittest.TestCase):
             decode = impl.forward("main", None, None, self.meta)
             self.assertFalse(decode.c8_overlap)
             self.assertTrue(self.meta.c8_overlap)
+            impl._qsfa_gather = Mock()
+            self.assertIs(impl.forward("main", None, None, self.meta), self.meta)
             self.meta.num_prefills = 1
             self.assertFalse(impl.forward("main", None, None, self.meta).c8_overlap)
             self.assertTrue(self.meta.c8_overlap)
-            self.assertEqual(forward.call_count, 2)
+            self.assertEqual(forward.call_count, 3)
 
     @patch.object(catlass, "_supported_query", return_value=True)
     def test_unsupported_layout_and_launch_error(self, _):
@@ -96,6 +98,83 @@ class TestGlm54Catlass(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "launch failed"):
             catlass.try_qsfa(*args, self.slots, True, 0.125)
         self.assertEqual(op.call_count, 1)
+
+    @patch.object(catlass, "_supported_query", return_value=True)
+    def test_gather_reuses_binding_and_retains_original_selection(self, _):
+        impl = Glm54HiSparseImpl.__new__(Glm54HiSparseImpl)
+        impl.index_group_index, impl.scale, impl.has_kv_reuse_cache = 0, 0.0625, True
+        result = self.query.clone()
+        launch = Mock(return_value=result)
+        impl._qsfa_gather = catlass.QSFAGather(launch)
+        impl._qsfa_op = Mock()
+        plan = torch.full((3, 2056), -1, dtype=torch.int32)
+        host = torch.zeros(256, 1, 656, dtype=self.history.dtype)
+        source, target, counts = self.slots.clone(), self.slots.clone(), torch.IntTensor([2, 0, 0])
+
+        def run(mapped_host):
+            return impl._attention_physical(
+                self.query,
+                self.rope,
+                self.history,
+                self.slots,
+                lengths=(1, 1),
+                indices_are_mapped=True,
+                overlap_inputs=(plan, mapped_host),
+            )
+
+        with (
+            patch.object(catlass.torch, "npu", create=True) as npu,
+            patch.object(catlass, "pack_c8_gather_plan", return_value=(source, target, counts)),
+            patch.object(AscendHiSparseImpl, "_attention_physical", return_value=None) as native,
+        ):
+            npu.is_current_stream_capturing.return_value = False
+            eager = run(host)
+            self.assertIsNone(launch.call_args.kwargs["keepalive"])
+            npu.is_current_stream_capturing.return_value = True
+            replay = run(host)
+            result.zero_()
+            torch.testing.assert_close(eager, self.query)
+            torch.testing.assert_close(replay, self.query)
+            args, kwargs = launch.call_args
+            torch.testing.assert_close(args[0], torch.cat((self.query, self.rope), dim=-1))
+            self.assertEqual(args[1:3], (host.data_ptr(), 256))
+            self.assertEqual(args[3].data_ptr(), self.history.data_ptr())
+            self.assertEqual(args[3].shape, (3, 128, 1, 656))
+            self.assertEqual(args[3].dtype, torch.uint8)
+            self.assertIs(args[4], source)
+            self.assertIs(args[5], target)
+            self.assertIs(kwargs["miss_counts"], counts)
+            self.assertIsNotNone(kwargs["keepalive"])
+            self.assertIs(impl._loop_decode_kv[1], self.slots)
+            self.assertTrue(impl._loop_decode_kv[2])
+            native.assert_not_called()
+
+            # The resolver has advanced. Never replay it or use paged QSFA on pending misses.
+            launch.side_effect = RuntimeError("launch failed")
+            with self.assertRaisesRegex(RuntimeError, "launch failed"):
+                run(host)
+            native.assert_not_called()
+            self.assertIsNone(run(host[:127]))
+            self.assertIsNone(run(host.clone()))
+            self.assertEqual(native.call_count, 2)
+            self.assertIs(native.call_args.kwargs["overlap_inputs"][0], plan)
+            impl._qsfa_op.assert_not_called()
+
+    @patch.object(catlass, "_supported_query", return_value=True)
+    def test_prefetched_follower_uses_resident_qsfa(self, _):
+        impl = Glm54HiSparseImpl.__new__(Glm54HiSparseImpl)
+        impl.index_group_index, impl.scale = 1, 0.0625
+        impl._qsfa_op = Mock(return_value=(torch.ones(3, 64, 512, dtype=self.query.dtype), None))
+        out = impl._attention_physical(
+            self.query,
+            self.rope,
+            self.history,
+            self.slots,
+            lengths=(1, 1),
+            indices_are_mapped=True,
+            overlap_inputs=(Mock(), Mock()),
+        )
+        torch.testing.assert_close(out, self.query)
 
     def test_missing_wheel_entry_leaves_other_pass_available(self):
         qsfa = Mock()
@@ -113,6 +192,7 @@ class TestGlm54Catlass(unittest.TestCase):
         def build():
             impl = Glm54HiSparseImpl.__new__(Glm54HiSparseImpl)
             impl.c8_cache_dtype, impl.num_heads = torch.float8_e4m3fn, 8
+            impl.index_group_index, impl.ascend_hisparse_cache_handle = 0, Mock()
             impl.__init__()
             return impl
 
@@ -125,12 +205,22 @@ class TestGlm54Catlass(unittest.TestCase):
             build()
             load.assert_not_called()
             profile.return_value.supports.return_value = True
-            qsfa, csa = Mock(), Mock()
-            for first, later in [(qsfa, csa), (qsfa, None), (None, csa), (None, None)]:
-                load.side_effect = {"quant_sparse_flash_attention": first, "mixed_quant_sparse_flash_mla": later}.get
+            qsfa, csa, gather = Mock(), Mock(), Mock()
+            for first, later, fused in [
+                (qsfa, csa, gather),
+                (qsfa, None, None),
+                (None, csa, gather),
+                (None, None, None),
+            ]:
+                load.side_effect = {
+                    "quant_sparse_flash_attention": first,
+                    "mixed_quant_sparse_flash_mla": later,
+                    "mixed_qsfa_gather": fused,
+                }.get
                 impl = build()
                 self.assertIs(impl._qsfa_op, first)
                 self.assertIs(impl._qsmla_csa_op, later)
+                self.assertIs(impl._qsfa_gather.op if impl._qsfa_gather else None, fused)
 
     @patch.object(catlass, "_supported_query", return_value=True)
     def test_paged_prefill_skips_decode_prefix(self, _):
